@@ -1,0 +1,157 @@
+From 67b570d1454d88a7f80ea2bb5cbdd9c0da46c6df Mon Sep 17 00:00:00 2001
+From: stefanoconiglio <33290924+stefanoconiglio@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 20:20:14 +0100
+Subject: [PATCH 24/25] A page's source line is never in a file TeX wrote
+ itself during the run
+
+Beamer copies a fragile frame's body into \jobname.vrb and typesets it
+from there, so the first record of such a page pointed into the .vrb, and
+page-image and the thumbnails named it as the page's source. What TeX read
+there is in TeXpresso's memory only: an editor following the pages found no
+such file and stayed where it was, or opened an older compile's copy, the
+last fragile frame of that run. synctex_page_source now takes a predicate
+of the inputs to pass over; main.c's names those whose file entry TeX
+wrote (FILE_WRITE: a .vrb, a .toc), so a fragile frame's page gives the
+document's line it was shipped from, its \end{frame}.
+---
+ src/frontend/main.c    | 22 +++++++++++++++++++---
+ src/frontend/synctex.c | 15 +++++++++++----
+ src/frontend/synctex.h |  8 +++++++-
+ 3 files changed, 37 insertions(+), 8 deletions(-)
+
+diff --git a/src/frontend/main.c b/src/frontend/main.c
+index e5e7f3e..a16aa8a 100644
+--- a/src/frontend/main.c
++++ b/src/frontend/main.c
+@@ -1197,6 +1197,22 @@ static void save_pixmap_as_sixel(fz_context *ctx, fz_pixmap *pix, const char *pa
+     fz_rethrow(ctx);
+ }
+ 
++// A file TeX wrote itself during the run and read back: Beamer's .vrb, where
++// a fragile frame's body is copied and typeset from, a .toc.  What TeX read
++// there is in no file the editor has (a copy on disk is an older run's), so
++// a page is never said to start there.  OPAQUE is the engine.
++static bool written_by_tex(fz_context *ctx, void *opaque, const char *name, int len)
++{
++  txp_engine *eng = opaque;
++  char path[1024];
++  if (len <= 0 || len >= (int)sizeof(path))
++    return false;
++  memcpy(path, name, len);
++  path[len] = 0;
++  fileentry_t *e = send(find_file, eng, ctx, path);
++  return e && e->saved.level == FILE_WRITE;
++}
++
+ // Write the displayed page as a PNG (a Sixel picture when the path ends in
+ // ".six") fitted to the box asked for by render-to, through a temporary
+ // file renamed in place (a reader never sees half an image), then tell the
+@@ -1284,7 +1300,7 @@ static void export_page(struct persistent_state *ps, ui_state *ui, fz_display_li
+     int src_len = 0, src_line = 0;
+     fz_buffer *sbuf = NULL;
+     synctex_t *stx = send(synctex, ui->eng, &sbuf);
+-    if (!synctex_page_source(ctx, stx, sbuf, ui->page, &src, &src_len, &src_line))
++    if (!synctex_page_source(ctx, stx, sbuf, ui->page, written_by_tex, ui->eng, &src, &src_len, &src_line))
+       src = NULL;
+     editor_page_image(ui->export_path, ui->page, send(page_count, ui->eng), iw, ih,
+                       ps->doc_path, src, src_len, src_line);
+@@ -1346,7 +1362,7 @@ static bool export_thumbnails_step(struct persistent_state *ps, ui_state *ui)
+     int src_len = 0, src_line = 0;
+     if (page < ui->thumbs_valid)
+     {
+-      if (!synctex_page_source(ctx, stx, sbuf, page, &src, &src_len, &src_line))
++      if (!synctex_page_source(ctx, stx, sbuf, page, written_by_tex, ui->eng, &src, &src_len, &src_line))
+         src = NULL;
+       editor_thumbnail(path, page, ui->thumbs_size[2 * page], ui->thumbs_size[2 * page + 1],
+                        ps->doc_path, src, src_len, src_line);
+@@ -1382,7 +1398,7 @@ static bool export_thumbnails_step(struct persistent_state *ps, ui_state *ui)
+       ui->thumbs_size[2 * page + 1] = ph;
+       if (page == ui->thumbs_valid)
+         ui->thumbs_valid = page + 1;
+-      if (!synctex_page_source(ctx, stx, sbuf, page, &src, &src_len, &src_line))
++      if (!synctex_page_source(ctx, stx, sbuf, page, written_by_tex, ui->eng, &src, &src_len, &src_line))
+         src = NULL;
+       editor_thumbnail(path, page, pw, ph, ps->doc_path, src, src_len, src_line);
+     }
+diff --git a/src/frontend/synctex.c b/src/frontend/synctex.c
+index 9eed713..6ad989c 100644
+--- a/src/frontend/synctex.c
++++ b/src/frontend/synctex.c
+@@ -721,7 +721,11 @@ static bool is_oneliner(enum kind k)
+ // package of the distribution), past the page's outer box, whose location is
+ // where the page was shipped out.  A page with no such record (a beamer frame,
+ // typeset whole when its \end{frame} is read) gives that shipout location.
+-static int own_input(fz_buffer *buf, synctex_t *stx, int tag,
++// A file TeX wrote itself during the run and read back (SKIP says which:
++// Beamer's .vrb, where a fragile frame's body is copied and typeset from, a
++// .toc) is passed over: what TeX read there is in no file the editor has.
++static int own_input(fz_context *ctx, fz_buffer *buf, synctex_t *stx, int tag,
++                     synctex_skip_fn *skip, void *opaque,
+                      const char **name, int *len)
+ {
+   if (tag <= 0 || tag > stx->input_off.len)
+@@ -730,13 +734,16 @@ static int own_input(fz_buffer *buf, synctex_t *stx, int tag,
+   int flen = get_input(buf, stx, tag - 1, &fname);
+   if (flen <= 0 || fname[0] == '/')
+     return 0;
++  if (skip && skip(ctx, opaque, fname, flen))
++    return 0;
+   *name = fname;
+   *len = flen;
+   return 1;
+ }
+ 
+ int synctex_page_source(fz_context *ctx, synctex_t *stx, fz_buffer *buf,
+-                        unsigned page, const char **name, int *len, int *line)
++                        unsigned page, synctex_skip_fn *skip, void *opaque,
++                        const char **name, int *len, int *line)
+ {
+   if (!stx || !buf || synctex_page_count(stx) <= page)
+     return 0;
+@@ -762,14 +769,14 @@ int synctex_page_source(fz_context *ctx, synctex_t *stx, fz_buffer *buf,
+       continue;
+     if (r.link.tag == r0.link.tag && r.link.line == r0.link.line)
+       continue;
+-    if (own_input(buf, stx, r.link.tag, name, len))
++    if (own_input(ctx, buf, stx, r.link.tag, skip, opaque, name, len))
+     {
+       *line = r.link.line;
+       return 1;
+     }
+   }
+ 
+-  if (have_r0 && own_input(buf, stx, r0.link.tag, name, len))
++  if (have_r0 && own_input(ctx, buf, stx, r0.link.tag, skip, opaque, name, len))
+   {
+     *line = r0.link.line;
+     return 1;
+diff --git a/src/frontend/synctex.h b/src/frontend/synctex.h
+index c5ebd12..ffa9fb6 100644
+--- a/src/frontend/synctex.h
++++ b/src/frontend/synctex.h
+@@ -25,6 +25,7 @@
+ #ifndef SYNCTEX_H_
+ #define SYNCTEX_H_
+ 
++#include <stdbool.h>
+ #include <mupdf/fitz/context.h>
+ #include <mupdf/fitz/buffer.h>
+ 
+@@ -40,8 +41,13 @@ void synctex_page_offset(fz_context *ctx, synctex_t *stx, unsigned index, int *b
+ int synctex_input_offset(fz_context *ctx, synctex_t *stx, unsigned index);
+ void synctex_scan(fz_context *ctx, synctex_t *stx, fz_buffer *buf, const char *doc_dir, unsigned page, int x, int y);
+ 
++// Whether the input NAME (LEN bytes, not NUL-terminated) is passed over as a
++// page's source.
++typedef bool synctex_skip_fn(fz_context *ctx, void *opaque, const char *name, int len);
++
+ int synctex_page_source(fz_context *ctx, synctex_t *stx, fz_buffer *buf,
+-                        unsigned page, const char **name, int *len, int *line);
++                        unsigned page, synctex_skip_fn *skip, void *opaque,
++                        const char **name, int *len, int *line);
+ 
+ int synctex_has_target(synctex_t *stx);
+ void synctex_set_target(synctex_t *stx, int current_page, const char *path, int line);
+-- 
+2.56.0
+

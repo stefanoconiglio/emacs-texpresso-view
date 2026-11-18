@@ -1,0 +1,56 @@
+From cd20104b180ec670d0d8e3731c41fcf180e2a94c Mon Sep 17 00:00:00 2001
+From: stefanoconiglio <33290924+stefanoconiglio@users.noreply.github.com>
+Date: Tue, 17 Nov 2026 01:28:14 +0100
+Subject: [PATCH 25/25] A rollback forgets a descriptor read ahead with a CHLD
+ it drops
+
+A TeX process that forks sends CHLD with the child's socket attached, and
+the driver's channel reads ahead, so the descriptor can be taken in
+(passed_fd) before the CHLD is parsed. A rollback then pops the process
+and empties the channel's input (channel_reset): the CHLD is never parsed,
+its descriptor stayed in passed_fd, and the next CHLD, from the process
+resumed, aborted the driver in read_. Seen with an edit while TeX ran
+ahead of the page on display. channel_reset now closes and clears it, and
+read_ drops a descriptor no CHLD took instead of aborting.
+---
+ src/frontend/sprotocol.c | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/src/frontend/sprotocol.c b/src/frontend/sprotocol.c
+index ba71106..9dc2860 100644
+--- a/src/frontend/sprotocol.c
++++ b/src/frontend/sprotocol.c
+@@ -85,9 +85,13 @@ static ssize_t read_(channel_t *t, int fd, void *data, size_t len)
+     if (nfds != 1)
+       abort();
+ 
++    // A descriptor still waiting here belongs to a CHLD that will never be
++    // parsed (channel_reset forgets those): drop it rather than abort.
+     if (t->passed_fd != -1)
+-      abort();
+-      //close(t->passed_fd);
++    {
++      fprintf(stderr, "sprotocol:read_: dropping a descriptor no CHLD took\n");
++      close(t->passed_fd);
++    }
+     t->passed_fd = fds0[0];
+   }
+ 
+@@ -622,6 +626,14 @@ void channel_reset(channel_t *t)
+ {
+   t->input.pos = t->input.len = 0;
+   t->output.pos = 0;
++  // A descriptor read ahead with a CHLD dropped here goes with it: the CHLD
++  // is never parsed, and kept, the descriptor made the next CHLD abort the
++  // driver in read_ (a rollback just as a TeX process forked).
++  if (t->passed_fd != -1)
++  {
++    close(t->passed_fd);
++    t->passed_fd = -1;
++  }
+ }
+ 
+ void *channel_get_buffer(channel_t *t, size_t n)
+-- 
+2.56.0
+
